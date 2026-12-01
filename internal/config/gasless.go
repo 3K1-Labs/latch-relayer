@@ -12,7 +12,6 @@ import (
 	"github.com/joho/godotenv"
 	"github.com/stellar/go-stellar-sdk/amount"
 	"github.com/stellar/go-stellar-sdk/keypair"
-	"github.com/stellar/go-stellar-sdk/network"
 	"github.com/stellar/go-stellar-sdk/strkey"
 
 	"github.com/latch/relayer/internal/gasless/keys"
@@ -63,13 +62,13 @@ type Gasless struct {
 	// ExecutorAuthLedgers is how long the executor's forward() signature
 	// stays valid.
 	ExecutorAuthLedgers int
-	// XLMUSDPrice, when set, is used instead of StellarExpert (testnet has no
+	// XLMUSDPrice, when set, is used instead of CoinGecko (testnet has no
 	// market price).
 	XLMUSDPrice float64
-	// StellarExpertURL is where the XLM price is read; StellarExpertAPIKey is
-	// optional, for production quotas.
-	StellarExpertURL    string
-	StellarExpertAPIKey string
+	// CoinGeckoPriceURL is where the XLM price is read; CoinGeckoAPIKey is an
+	// optional demo key, so the relayer isn't on the shared keyless limit.
+	CoinGeckoPriceURL string
+	CoinGeckoAPIKey   string
 	// XLMUSDMin/Max bound a plausible XLM price; outside them USDC fees are
 	// refused instead of priced.
 	XLMUSDMin, XLMUSDMax float64
@@ -248,10 +247,6 @@ func loadForward(cfg *Gasless) error {
 		}
 		cfg.XLMUSDPrice = p
 	}
-	net := "testnet"
-	if cfg.NetworkPassphrase == network.PublicNetworkPassphrase {
-		net = "public"
-	}
 	if cfg.XLMUSDMin, err = envFloat("XLM_USD_MIN", 0.01); err != nil {
 		return err
 	}
@@ -287,7 +282,8 @@ func loadForward(cfg *Gasless) error {
 	if cfg.ForwarderSweepAlertUnits, err = amount.ParseInt64(sweep); err != nil || cfg.ForwarderSweepAlertUnits < 0 {
 		return fmt.Errorf("FORWARDER_SWEEP_ALERT must be a non-negative token amount, got %q", sweep)
 	}
-	cfg.StellarExpertURL = getEnv("STELLAR_EXPERT_PRICE_URL", "https://api.stellar.expert/explorer/"+net+"/asset/XLM")
-	cfg.StellarExpertAPIKey = os.Getenv("STELLAR_EXPERT_API_KEY")
+	cfg.CoinGeckoPriceURL = getEnv("COINGECKO_PRICE_URL",
+		"https://api.coingecko.com/api/v3/simple/price?ids=stellar&vs_currencies=usd&include_last_updated_at=true")
+	cfg.CoinGeckoAPIKey = os.Getenv("COINGECKO_API_KEY")
 	return nil
 }
