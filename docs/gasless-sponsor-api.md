@@ -111,7 +111,7 @@ The user reimburses the fee only if the transaction succeeds. If it fails on-cha
 ### Price and input bounds
 
 - USDC fees convert at XLM/USD. A price that's unavailable or outside `XLM_USD_MIN`–`XLM_USD_MAX` (defaults 0.01–10) is never used: the **last good price** stands in for up to `PRICE_MAX_STALE_MINUTES` (default 30), logging `ALERT gasless: …` and incrementing `<namespace>_price_fallback_total{reason}` (`unavailable`, `out_of_range`) each time. After that, USDC fees are refused (`reason="refused"`, `503 price_unavailable`). XLM fees need no price and are unaffected.
-- The StellarExpert response read is capped at 64 KB.
+- XLM/USD comes from CoinGecko (`COINGECKO_API_KEY` as a demo key; `XLM_USD_PRICE` fixes it instead). A CoinGecko price last updated more than 10 minutes ago counts as unavailable. The response read is capped at 64 KB.
 - `resource_fee_stroops` must be between 0 and 1,000,000,000 (100 XLM), and the relayer's own simulated resource fee is held to the same bound. Fee arithmetic uses big integers, so it can't wrap.
 
 ## `GET /gasless/requests/{request_id}`

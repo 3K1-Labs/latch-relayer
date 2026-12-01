@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -452,23 +453,67 @@ func TestForward_ImplausibleResourceFeeIsRefused(t *testing.T) {
 	}
 }
 
-func TestStellarExpertPrice_BoundedBody(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+func TestCoinGeckoPrice(t *testing.T) {
+	fresh := time.Now().Unix()
+	stale := time.Now().Add(-2 * maxPriceAge).Unix()
+	tests := []struct {
+		name    string
+		status  int
+		body    string
+		want    float64
+		wantErr bool
+	}{
+		{"fresh price", http.StatusOK, fmt.Sprintf(`{"stellar":{"usd":0.2,"last_updated_at":%d}}`, fresh), 0.2, false},
+		{"stale price", http.StatusOK, fmt.Sprintf(`{"stellar":{"usd":0.2,"last_updated_at":%d}}`, stale), 0, true},
+		{"no last_updated_at", http.StatusOK, `{"stellar":{"usd":0.2}}`, 0, true},
+		{"no stellar entry", http.StatusOK, `{}`, 0, true},
+		{"no usd price", http.StatusOK, fmt.Sprintf(`{"stellar":{"last_updated_at":%d}}`, fresh), 0, true},
+		{"zero price", http.StatusOK, fmt.Sprintf(`{"stellar":{"usd":0,"last_updated_at":%d}}`, fresh), 0, true},
+		{"rate limited", http.StatusTooManyRequests, `{"status":{"error_code":429}}`, 0, true},
+		{"malformed body", http.StatusOK, `not json`, 0, true},
 		// A body far past the limit, with the price at the end.
-		_, _ = w.Write([]byte(`{"pad":"` + strings.Repeat("x", 2*maxPriceBody) + `","price":0.2}`))
+		{"over-long body", http.StatusOK, `{"pad":"` + strings.Repeat("x", 2*maxPriceBody) +
+			fmt.Sprintf(`","stellar":{"usd":0.2,"last_updated_at":%d}}`, fresh), 0, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			p := &CoinGeckoPrice{URL: srv.URL, TTL: time.Minute}
+			got, err := p.XLMUSD(context.Background())
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("want an error, got price %v", got)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("got %v, %v; want %v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestCoinGeckoPrice_KeyAndCache(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if got := r.Header.Get("x-cg-demo-api-key"); got != "demo-key" {
+			t.Errorf("x-cg-demo-api-key = %q", got)
+		}
+		_, _ = fmt.Fprintf(w, `{"stellar":{"usd":0.2,"last_updated_at":%d}}`, time.Now().Unix())
 	}))
 	defer srv.Close()
-	p := &StellarExpertPrice{URL: srv.URL, TTL: time.Minute}
-	if _, err := p.XLMUSD(context.Background()); err == nil {
-		t.Fatal("an over-long body must be refused, not read")
+	p := &CoinGeckoPrice{URL: srv.URL, APIKey: "demo-key", TTL: time.Minute}
+	for range 3 {
+		if got, err := p.XLMUSD(context.Background()); err != nil || got != 0.2 {
+			t.Fatalf("got %v, %v", got, err)
+		}
 	}
-
-	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"asset":"XLM","price":0.2}`))
-	}))
-	defer ok.Close()
-	p = &StellarExpertPrice{URL: ok.URL, TTL: time.Minute}
-	if got, err := p.XLMUSD(context.Background()); err != nil || got != 0.2 {
-		t.Fatalf("normal body: %v %v", got, err)
+	if calls != 1 {
+		t.Fatalf("fetched %d times within the TTL, want 1", calls)
 	}
 }

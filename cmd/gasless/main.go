@@ -263,7 +263,7 @@ func main() {
 }
 
 // forwardConfig builds forward mode: XLM (always) and USDC (when configured)
-// as fee tokens, priced with a fixed XLM/USD price or StellarExpert.
+// as fee tokens, priced with a fixed XLM/USD price or CoinGecko.
 func forwardConfig(cfg *config.Gasless) (*sponsor.Forward, error) {
 	nativeID, err := xdr.MustNewNativeAsset().ContractID(cfg.NetworkPassphrase)
 	if err != nil {
@@ -278,9 +278,9 @@ func forwardConfig(cfg *config.Gasless) (*sponsor.Forward, error) {
 		tokens[cfg.USDCContractID] = sponsor.FeeToken{Contract: cfg.USDCContractID, Symbol: "USDC"}
 	}
 
-	var prices sponsor.PriceSource = &sponsor.StellarExpertPrice{
-		URL:    cfg.StellarExpertURL,
-		APIKey: cfg.StellarExpertAPIKey,
+	var prices sponsor.PriceSource = &sponsor.CoinGeckoPrice{
+		URL:    cfg.CoinGeckoPriceURL,
+		APIKey: cfg.CoinGeckoAPIKey,
 		TTL:    time.Minute,
 		Client: &http.Client{Timeout: 5 * time.Second, Transport: httpx.OutboundTransport()},
 	}

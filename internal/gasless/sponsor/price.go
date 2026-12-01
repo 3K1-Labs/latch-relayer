@@ -11,8 +11,12 @@ import (
 	"time"
 )
 
-// maxPriceBody bounds a StellarExpert response read.
+// maxPriceBody bounds a CoinGecko response read.
 const maxPriceBody = 64 << 10
+
+// maxPriceAge is how old CoinGecko's own last update may be before its price
+// is refused: a stalled feed must not look healthy.
+const maxPriceAge = 10 * time.Minute
 
 // FixedPrice is a configured XLM/USD price. For testnet, where no market
 // price exists, and for tests.
@@ -20,12 +24,12 @@ type FixedPrice float64
 
 func (p FixedPrice) XLMUSD(context.Context) (float64, error) { return float64(p), nil }
 
-// StellarExpertPrice reads XLM/USD from the StellarExpert API, caching it for
-// TTL. A failed refresh is an error: Forward decides whether the last good
-// price may stand in, and alerts when it does.
-type StellarExpertPrice struct {
-	URL    string // e.g. https://api.stellar.expert/explorer/public/asset/XLM
-	APIKey string // optional; sent as a bearer token for production quotas
+// CoinGeckoPrice reads XLM/USD from CoinGecko's simple/price endpoint,
+// caching it for TTL. A failed refresh is an error: Forward decides whether
+// the last good price may stand in, and alerts when it does.
+type CoinGeckoPrice struct {
+	URL    string // e.g. https://api.coingecko.com/api/v3/simple/price?ids=stellar&vs_currencies=usd&include_last_updated_at=true
+	APIKey string // optional demo key, sent as x-cg-demo-api-key; keyless calls share a low public rate limit
 	TTL    time.Duration
 	Client *http.Client
 
@@ -34,7 +38,7 @@ type StellarExpertPrice struct {
 	fetched time.Time
 }
 
-func (s *StellarExpertPrice) XLMUSD(ctx context.Context) (float64, error) {
+func (s *CoinGeckoPrice) XLMUSD(ctx context.Context) (float64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.price > 0 && time.Since(s.fetched) < s.TTL {
@@ -48,15 +52,16 @@ func (s *StellarExpertPrice) XLMUSD(ctx context.Context) (float64, error) {
 	return p, nil
 }
 
-func (s *StellarExpertPrice) fetch(ctx context.Context) (float64, error) {
+func (s *CoinGeckoPrice) fetch(ctx context.Context) (float64, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.URL, nil)
 	if err != nil {
 		return 0, err
 	}
+	req.Header.Set("Accept", "application/json")
 	if s.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+s.APIKey)
+		req.Header.Set("x-cg-demo-api-key", s.APIKey)
 	}
 	client := s.Client
 	if client == nil {
@@ -64,23 +69,32 @@ func (s *StellarExpertPrice) fetch(ctx context.Context) (float64, error) {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("stellar.expert: %w", err)
+		return 0, fmt.Errorf("coingecko: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("stellar.expert: status %d", resp.StatusCode)
+		return 0, fmt.Errorf("coingecko: status %d", resp.StatusCode)
 	}
 	var body struct {
-		Price *float64 `json:"price"`
+		Stellar *struct {
+			USD           *float64 `json:"usd"`
+			LastUpdatedAt int64    `json:"last_updated_at"`
+		} `json:"stellar"`
 	}
-	// The asset document is a few KB; never read more than maxPriceBody.
+	// The response is tens of bytes; never read more than maxPriceBody.
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxPriceBody)).Decode(&body); err != nil {
-		return 0, fmt.Errorf("stellar.expert: decode: %w", err)
+		return 0, fmt.Errorf("coingecko: decode: %w", err)
 	}
-	if body.Price == nil || *body.Price <= 0 {
-		return 0, errors.New("stellar.expert: no XLM price")
+	if body.Stellar == nil || body.Stellar.USD == nil || *body.Stellar.USD <= 0 {
+		return 0, errors.New("coingecko: no XLM price")
 	}
-	return *body.Price, nil
+	if body.Stellar.LastUpdatedAt <= 0 {
+		return 0, errors.New("coingecko: no last_updated_at")
+	}
+	if age := time.Since(time.Unix(body.Stellar.LastUpdatedAt, 0)); age > maxPriceAge {
+		return 0, fmt.Errorf("coingecko: XLM price is %s old", age.Round(time.Second))
+	}
+	return *body.Stellar.USD, nil
 }
 
 // Quote is what latch-api needs to build a forward() call the user signs.
