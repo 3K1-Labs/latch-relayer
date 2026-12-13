@@ -47,6 +47,9 @@ func TestLoadGasless_Success(t *testing.T) {
 	if cfg.InstanceID == "" {
 		t.Fatal("instance id not defaulted")
 	}
+	if cfg.SponsorMaxRuleChangesPerWalletPerDay != 10 {
+		t.Fatalf("rule-change cap default = %d, want 10", cfg.SponsorMaxRuleChangesPerWalletPerDay)
+	}
 	if cfg.ForwarderSweepAlertUnits != 10*10_000_000 {
 		t.Fatalf("sweep alert default = %d, want 10 tokens", cfg.ForwarderSweepAlertUnits)
 	}
@@ -81,21 +84,22 @@ func TestLoadGasless_RefusesDepositSettings(t *testing.T) {
 
 func TestLoadGasless_Validation(t *testing.T) {
 	cases := map[string]func(t *testing.T){
-		"missing forwarder":  func(t *testing.T) { t.Setenv("FEE_FORWARDER_CONTRACT_ID", "") },
-		"forwarder not C":    func(t *testing.T) { t.Setenv("FEE_FORWARDER_CONTRACT_ID", keypair.MustRandom().Address()) },
-		"executor mismatch":  func(t *testing.T) { t.Setenv("EXECUTOR_ADDRESS", keypair.MustRandom().Address()) },
-		"missing funder":     func(t *testing.T) { t.Setenv("FUNDER_PRIVATE_KEY", "") },
-		"short seed":         func(t *testing.T) { t.Setenv("CHANNEL_SEED", "0001") },
-		"seed not hex":       func(t *testing.T) { t.Setenv("CHANNEL_SEED", "not-hex-not-hex-not-hex-not-hex!") },
-		"no channel count":   func(t *testing.T) { t.Setenv("CHANNEL_COUNT", "") },
-		"bad funder floor":   func(t *testing.T) { t.Setenv("FUNDER_MIN_XLM", "lots") },
-		"no sponsored calls": func(t *testing.T) { t.Setenv("SPONSORED_CALLS", " ") },
-		"bad wallet cap":     func(t *testing.T) { t.Setenv("SPONSOR_MAX_TX_PER_WALLET", "0") },
-		"inclusion too low":  func(t *testing.T) { t.Setenv("MAX_INCLUSION_FEE_STROOPS", "50") },
-		"usdc not C":         func(t *testing.T) { t.Setenv("USDC_CONTRACT_ID", keypair.MustRandom().Address()) },
-		"bad price":          func(t *testing.T) { t.Setenv("XLM_USD_PRICE", "-1") },
-		"bad margin":         func(t *testing.T) { t.Setenv("FEE_MARGIN_BPS", "abc") },
-		"short auth window":  func(t *testing.T) { t.Setenv("EXECUTOR_AUTH_LEDGERS", "2") },
+		"missing forwarder":   func(t *testing.T) { t.Setenv("FEE_FORWARDER_CONTRACT_ID", "") },
+		"forwarder not C":     func(t *testing.T) { t.Setenv("FEE_FORWARDER_CONTRACT_ID", keypair.MustRandom().Address()) },
+		"executor mismatch":   func(t *testing.T) { t.Setenv("EXECUTOR_ADDRESS", keypair.MustRandom().Address()) },
+		"missing funder":      func(t *testing.T) { t.Setenv("FUNDER_PRIVATE_KEY", "") },
+		"short seed":          func(t *testing.T) { t.Setenv("CHANNEL_SEED", "0001") },
+		"seed not hex":        func(t *testing.T) { t.Setenv("CHANNEL_SEED", "not-hex-not-hex-not-hex-not-hex!") },
+		"no channel count":    func(t *testing.T) { t.Setenv("CHANNEL_COUNT", "") },
+		"bad funder floor":    func(t *testing.T) { t.Setenv("FUNDER_MIN_XLM", "lots") },
+		"no sponsored calls":  func(t *testing.T) { t.Setenv("SPONSORED_CALLS", " ") },
+		"bad wallet cap":      func(t *testing.T) { t.Setenv("SPONSOR_MAX_TX_PER_WALLET", "0") },
+		"bad rule-change cap": func(t *testing.T) { t.Setenv("SPONSOR_MAX_RULE_CHANGES_PER_WALLET_PER_DAY", "0") },
+		"inclusion too low":   func(t *testing.T) { t.Setenv("MAX_INCLUSION_FEE_STROOPS", "50") },
+		"usdc not C":          func(t *testing.T) { t.Setenv("USDC_CONTRACT_ID", keypair.MustRandom().Address()) },
+		"bad price":           func(t *testing.T) { t.Setenv("XLM_USD_PRICE", "-1") },
+		"bad margin":          func(t *testing.T) { t.Setenv("FEE_MARGIN_BPS", "abc") },
+		"short auth window":   func(t *testing.T) { t.Setenv("EXECUTOR_AUTH_LEDGERS", "2") },
 		"price bounds inverted": func(t *testing.T) {
 			t.Setenv("XLM_USD_MIN", "5")
 			t.Setenv("XLM_USD_MAX", "1")

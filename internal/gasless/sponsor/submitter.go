@@ -164,6 +164,7 @@ func (s *Submitter) Prepare(ctx context.Context, req Request) (p Prepared, exist
 		PayloadHash:   hash,
 		Wallet:        req.Wallet,
 		Mode:          req.Mode,
+		Purpose:       req.Purpose,
 		Contract:      contract,
 		Function:      function,
 		MaxFeeStroops: s.maxBid(int64(sd.ResourceFee)),

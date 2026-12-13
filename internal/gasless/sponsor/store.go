@@ -46,9 +46,13 @@ type Record struct {
 
 // Limits are the sponsorship caps, and forward mode's exposure caps.
 type Limits struct {
-	MaxTxPerWallet      int   // sponsored transactions per wallet, ever
-	MaxStroopsPerWallet int64 // sponsored spend per wallet, ever
+	MaxTxPerWallet      int   // sponsored setup transactions per wallet, ever
+	MaxStroopsPerWallet int64 // sponsored setup spend per wallet, ever
 	MaxStroopsPerDay    int64 // sponsored spend across all wallets, rolling 24h
+	// MaxRuleChangesPerWalletPerDay caps sponsored rule changes per wallet
+	// over a rolling 24h. They are an ongoing owner action, so they don't
+	// draw on the lifetime setup allowance; MaxStroopsPerDay still applies.
+	MaxRuleChangesPerWalletPerDay int
 
 	// Forward mode: the user reimburses the fee, but only if the transaction
 	// succeeds. If it fails on-chain, FeeForwarder's fee collection reverts
@@ -67,6 +71,8 @@ var (
 	ErrConflict = errors.New("request_id was already used for a different transaction")
 	// ErrWalletCap: the wallet has used its sponsorship allowance.
 	ErrWalletCap = errors.New("wallet sponsorship cap reached")
+	// ErrRuleChangeCap: the wallet has used today's sponsored rule changes.
+	ErrRuleChangeCap = errors.New("wallet rule-change sponsorship cap reached; try again later")
 	// ErrDailyBudget: Latch's daily sponsorship budget is spent.
 	ErrDailyBudget = errors.New("daily sponsorship budget reached")
 	// ErrForwardFailures: the wallet's user-paid transactions failed on-chain
@@ -121,6 +127,7 @@ type Reservation struct {
 	PayloadHash   string
 	Wallet        string
 	Mode          Mode
+	Purpose       Purpose
 	Contract      string
 	Function      string
 	MaxFeeStroops int64
@@ -177,11 +184,11 @@ func (s *Store) Reserve(ctx context.Context, res Reservation, lim Limits) (rec R
 		}
 		rec, err = scanRecord(tx.QueryRow(ctx, `
 			INSERT INTO sponsored_transactions
-				(request_id, payload_hash, wallet, mode, target_contract, target_function, fee_reserved_stroops,
+				(request_id, payload_hash, wallet, mode, purpose, target_contract, target_function, fee_reserved_stroops,
 				 user_fee_token, user_fee_symbol, user_fee_amount)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 			RETURNING `+recordColumns,
-			res.RequestID, res.PayloadHash, res.Wallet, res.Mode, res.Contract, res.Function, res.MaxFeeStroops,
+			res.RequestID, res.PayloadHash, res.Wallet, res.Mode, res.Purpose.budget(), res.Contract, res.Function, res.MaxFeeStroops,
 			feeToken, feeSymbol, feeAmount))
 		if err != nil {
 			return fmt.Errorf("insert sponsored transaction: %w", err)
@@ -192,18 +199,33 @@ func (s *Store) Reserve(ctx context.Context, res Reservation, lim Limits) (rec R
 }
 
 // checkCaps refuses a sponsored reservation that would overrun the wallet's
-// allowance or the daily budget. Runs under Reserve's lock.
+// allowance for its purpose, or the daily budget. Runs under Reserve's lock.
 func checkCaps(ctx context.Context, tx pgx.Tx, res Reservation, lim Limits) error {
-	var count int
-	var walletSpend int64
-	if err := tx.QueryRow(ctx, `SELECT count(*), `+spendSQL+`
-		FROM sponsored_transactions
-		WHERE wallet = $1 AND mode = $2 AND status <> 'rejected'`,
-		res.Wallet, res.Mode).Scan(&count, &walletSpend); err != nil {
-		return fmt.Errorf("wallet usage: %w", err)
-	}
-	if count >= lim.MaxTxPerWallet || walletSpend+res.MaxFeeStroops > lim.MaxStroopsPerWallet {
-		return ErrWalletCap
+	switch res.Purpose.budget() {
+	case PurposeRuleChange:
+		var count int
+		if err := tx.QueryRow(ctx, `SELECT count(*)
+			FROM sponsored_transactions
+			WHERE wallet = $1 AND mode = $2 AND purpose = 'rule_change' AND status <> 'rejected'
+			  AND created_at > NOW() - INTERVAL '24 hours'`,
+			res.Wallet, res.Mode).Scan(&count); err != nil {
+			return fmt.Errorf("wallet rule-change usage: %w", err)
+		}
+		if count >= lim.MaxRuleChangesPerWalletPerDay {
+			return ErrRuleChangeCap
+		}
+	default:
+		var count int
+		var walletSpend int64
+		if err := tx.QueryRow(ctx, `SELECT count(*), `+spendSQL+`
+			FROM sponsored_transactions
+			WHERE wallet = $1 AND mode = $2 AND purpose = 'setup' AND status <> 'rejected'`,
+			res.Wallet, res.Mode).Scan(&count, &walletSpend); err != nil {
+			return fmt.Errorf("wallet usage: %w", err)
+		}
+		if count >= lim.MaxTxPerWallet || walletSpend+res.MaxFeeStroops > lim.MaxStroopsPerWallet {
+			return ErrWalletCap
+		}
 	}
 
 	var daySpend int64

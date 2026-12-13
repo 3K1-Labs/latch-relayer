@@ -81,6 +81,75 @@ func TestStore_WalletCaps(t *testing.T) {
 	}
 }
 
+func ruleChange(id, wallet string, fee int64) Reservation {
+	r := reservation(id, wallet, fee)
+	r.Purpose = PurposeRuleChange
+	r.Function = "update_context_rule_valid_until"
+	return r
+}
+
+func TestStore_RuleChangesHaveTheirOwnDailyCap(t *testing.T) {
+	s, ctx := newStore(t), context.Background()
+	lim := Limits{MaxTxPerWallet: 1, MaxStroopsPerWallet: 1 << 40, MaxStroopsPerDay: 1 << 40,
+		MaxRuleChangesPerWalletPerDay: 2}
+
+	// Setup uses up the lifetime allowance.
+	if _, _, err := s.Reserve(ctx, reservation("setup1", "A", 100), lim); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Reserve(ctx, reservation("setup2", "A", 100), lim); !errors.Is(err, ErrWalletCap) {
+		t.Fatalf("setup cap: err = %v", err)
+	}
+	// Rule changes still go through, up to their own cap.
+	for _, id := range []string{"rc1", "rc2"} {
+		if _, _, err := s.Reserve(ctx, ruleChange(id, "A", 100), lim); err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+	}
+	if _, _, err := s.Reserve(ctx, ruleChange("rc3", "A", 100), lim); !errors.Is(err, ErrRuleChangeCap) {
+		t.Fatalf("rule-change cap: err = %v", err)
+	}
+	// Rule changes don't count against setup either: another wallet's setup is unaffected.
+	if _, _, err := s.Reserve(ctx, reservation("setupB", "B", 100), lim); err != nil {
+		t.Fatalf("other wallet setup: %v", err)
+	}
+	// They age out of the 24h window.
+	if _, err := s.db.Exec(ctx, `UPDATE sponsored_transactions SET created_at = NOW() - INTERVAL '25 hours' WHERE request_id = 'rc1'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Reserve(ctx, ruleChange("rc3", "A", 100), lim); err != nil {
+		t.Fatalf("after one left the window: %v", err)
+	}
+}
+
+func TestStore_UnknownPurposeCountsAsSetup(t *testing.T) {
+	s, ctx := newStore(t), context.Background()
+	lim := Limits{MaxTxPerWallet: 1, MaxStroopsPerWallet: 1 << 40, MaxStroopsPerDay: 1 << 40,
+		MaxRuleChangesPerWalletPerDay: 10}
+
+	odd := reservation("x1", "A", 100)
+	odd.Purpose = "something_else"
+	if _, _, err := s.Reserve(ctx, odd, lim); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Reserve(ctx, reservation("x2", "A", 100), lim); !errors.Is(err, ErrWalletCap) {
+		t.Fatalf("unknown purpose should use the setup allowance: err = %v", err)
+	}
+}
+
+func TestStore_RuleChangesShareTheDailyBudget(t *testing.T) {
+	s, ctx := newStore(t), context.Background()
+	lim := Limits{MaxTxPerWallet: 100, MaxStroopsPerWallet: 1 << 40, MaxStroopsPerDay: 150,
+		MaxRuleChangesPerWalletPerDay: 100}
+
+	if _, _, err := s.Reserve(ctx, reservation("s1", "A", 100), lim); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Reserve(ctx, ruleChange("rc1", "B", 100), lim); !errors.Is(err, ErrDailyBudget) {
+		t.Fatalf("daily budget: err = %v", err)
+	}
+}
+
 func TestStore_DailyBudgetHoldsUnderConcurrency(t *testing.T) {
 	s, ctx := newStore(t), context.Background()
 	lim := Limits{MaxTxPerWallet: 100, MaxStroopsPerWallet: 1 << 40, MaxStroopsPerDay: 1_000}

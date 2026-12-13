@@ -150,6 +150,8 @@ func main() {
 			MaxStroopsPerWallet: cfg.SponsorMaxStroopsPerWallet,
 			MaxStroopsPerDay:    cfg.SponsorMaxStroopsPerDay,
 
+			MaxRuleChangesPerWalletPerDay: cfg.SponsorMaxRuleChangesPerWalletPerDay,
+
 			MaxForwardFailuresPerWallet: cfg.ForwardMaxFailuresPerWallet,
 			ForwardFailureWindow:        cfg.ForwardFailureWindow,
 			MaxForwardInFlightPerWallet: cfg.ForwardMaxInFlightPerWallet,
