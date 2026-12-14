@@ -4,7 +4,7 @@ How latch-api submits wallet transactions through the gasless service. latch-api
 
 Two modes:
 
-- **Sponsored:** Latch pays and the user is charged nothing. Only a new wallet's setup calls qualify (`SPONSORED_CALLS`), within per-wallet and daily caps.
+- **Sponsored:** Latch pays and the user is charged nothing. Only the calls in `SPONSORED_CALLS` qualify: a new wallet's setup and the owner's rule changes (allowances, sessions, multisig signers and threshold), within per-wallet and daily caps. The list must match latch-api's `sponsoredWalletFunctions` and `sponsoredPolicyFunctions`.
 - **Forward:** the user reimburses the fee in XLM, or USDC if they hold no XLM, through the FeeForwarder contract. See [Forward mode](#forward-mode). Sponsorship caps don't apply, but exposure caps do: see [Forward exposure caps](#forward-exposure-caps).
 
 All routes need `Authorization: Bearer <RELAYER_API_KEY>`. Clients never call this service.
@@ -25,6 +25,7 @@ All routes need `Authorization: Bearer <RELAYER_API_KEY>`. Clients never call th
 | `request_id` | 8–64 characters of `[A-Za-z0-9_-]`. Idempotency key: the same id with the same body returns the stored outcome and never pays twice; the same id with a different body is `409`. |
 | `wallet` | The C-address the transaction is for. Caps are counted against it. |
 | `mode` | `sponsored` or `forward`. |
+| `purpose` | Optional, sponsored mode only: which allowance the submission uses. `setup` (default) for a new wallet's setup; `rule_change` for an owner's rule change (allowances, sessions, signers, threshold). A missing or unknown value counts as `setup`. |
 | `transaction` | An unsigned v1 envelope with **exactly one** `InvokeHostFunction` operation that invokes a contract, with its authorization entries already signed. Its source account, sequence number, fee, time bounds and Soroban data are ignored: the service re-sources it onto a channel and re-simulates. |
 
 What the service checks before it pays:
@@ -33,7 +34,7 @@ What the service checks before it pays:
 - No authorization entry uses source-account credentials (they would authorize as the channel) or claims to act for the executor, funder or a channel.
 - Simulation in **enforce** auth mode succeeds, so a bad or expired user signature fails here and costs nothing.
 - The funder is above `FUNDER_MIN_XLM`.
-- The wallet is under `SPONSOR_MAX_TX_PER_WALLET` and `SPONSOR_MAX_XLM_PER_WALLET`, and all wallets together are under `SPONSOR_MAX_XLM_PER_DAY`. The submission's maximum cost is reserved before sending, under a lock, so concurrent requests can't overrun a cap.
+- For `setup`, the wallet is under `SPONSOR_MAX_TX_PER_WALLET` and `SPONSOR_MAX_XLM_PER_WALLET` (over its lifetime). For `rule_change`, it is under `SPONSOR_MAX_RULE_CHANGES_PER_WALLET_PER_DAY` (default 10, rolling 24h), which doesn't touch the setup allowance. Either way, all wallets together are under `SPONSOR_MAX_XLM_PER_DAY`. The submission's maximum cost is reserved before sending, under a lock, so concurrent requests can't overrun a cap.
 
 ### Responses
 
@@ -67,7 +68,7 @@ Refusals before anything is reserved come back as `{"error": {"code", "message"}
 | 403 | `not_sponsorable` |
 | 409 | `request_id_conflict` |
 | 422 | `simulation_failed`, `max_fee_too_low` (forward: the signed maximum doesn't cover the fee; quote again and re-sign) |
-| 429 | `wallet_cap_reached`, `daily_budget_reached`, `forward_failure_limit` (wallet's user-paid transactions failed on-chain too often recently; try later), `forward_in_flight_limit` (too many in flight; retry once one settles) |
+| 429 | `wallet_cap_reached`, `rule_change_cap_reached` (wallet's sponsored rule changes for the last 24h are used; try later), `daily_budget_reached`, `forward_failure_limit` (wallet's user-paid transactions failed on-chain too often recently; try later), `forward_in_flight_limit` (too many in flight; retry once one settles) |
 | 501 | `not_implemented` (forward mode not configured) |
 | 503 | `sponsorship_unavailable` (funder below its floor), `price_unavailable` (no usable XLM price for a USDC fee and none recent enough to stand in) |
 
@@ -86,7 +87,7 @@ POST /gasless/quote
 {"fee_forwarder": "C…", "relayer": "G…EXECUTOR", "fee_token": "C…", "symbol": "XLM", "max_fee_amount": 114043}
 ```
 
-`max_fee_amount` is in the token's units (7 decimals). It covers the highest inclusion fee this service will bid plus `FEE_MARGIN_BPS`, so a surge can't push the real fee above it. The user is charged the actual cost, usually much less. `GET /gasless/fee-tokens` lists the accepted tokens with the `fee_forwarder` and `relayer` addresses.
+`max_fee_amount` is in the token's units (7 decimals). It covers the highest inclusion fee this service will bid plus `FEE_MARGIN_BPS`, so a surge can't push the real fee above it. The user is charged the actual cost, usually much less. `GET /gasless/fee-tokens` lists the accepted tokens with the `fee_forwarder` and `relayer` addresses, and `sponsored_calls`: the `SPONSORED_CALLS` entries this service will pay for, so latch-api can log any call it would sponsor that isn't there.
 
 **2. Build and sign** — latch-api wraps the action in `forward(fee_token, fee_amount, max_fee_amount, expiration_ledger, target_contract, target_fn, target_args, user, relayer)` on `fee_forwarder`, with any `fee_amount` (it is replaced) and `relayer` from the quote. It simulates in record mode, keeps the **user's** authorization entry (rooted at `forward` with `(fee_token, max_fee_amount, expiration_ledger, target_contract, target_fn, target_args)`, with the fee token's `approve` and the target call beneath it), has the user sign it, and **drops the executor's entry**.
 

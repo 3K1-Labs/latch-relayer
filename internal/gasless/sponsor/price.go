@@ -156,6 +156,10 @@ func (s *Submitter) FeeTokens() []FeeToken {
 	return out
 }
 
+// SponsoredCalls returns the SPONSORED_CALLS policy, so latch-api can check
+// its own list of calls to sponsor against it.
+func (s *Submitter) SponsoredCalls() []string { return s.Policy.Calls() }
+
 // ForwardAddresses returns the FeeForwarder and the executor (forward()'s
 // relayer argument), or empty strings when forward mode is off.
 func (s *Submitter) ForwardAddresses() (feeForwarder, relayer string) {

@@ -23,13 +23,34 @@ import (
 type Mode string
 
 const (
-	// ModeSponsored: Latch pays and the user is charged nothing. Only for a
-	// new wallet's setup transactions (see Policy).
+	// ModeSponsored: Latch pays and the user is charged nothing. Only for the
+	// calls in Policy: a new wallet's setup and the owner's rule changes.
 	ModeSponsored Mode = "sponsored"
 	// ModeForward: the user reimburses the fee in XLM or USDC through the
 	// FeeForwarder contract (forward.go).
 	ModeForward Mode = "forward"
 )
+
+// Purpose is which sponsorship budget a sponsored submission draws on.
+type Purpose string
+
+const (
+	// PurposeSetup: a new wallet's setup. Capped per wallet over its lifetime.
+	PurposeSetup Purpose = "setup"
+	// PurposeRuleChange: an owner's change to their rules (allowances,
+	// sessions, signers, threshold). Capped per wallet over a rolling day.
+	PurposeRuleChange Purpose = "rule_change"
+)
+
+// budget is the purpose a submission counts against. Anything other than
+// rule_change, including a missing purpose from an older latch-api, counts as
+// setup, so those builds keep today's behaviour.
+func (p Purpose) budget() Purpose {
+	if p == PurposeRuleChange {
+		return PurposeRuleChange
+	}
+	return PurposeSetup
+}
 
 // Request is one submission from latch-api.
 type Request struct {
@@ -40,6 +61,9 @@ type Request struct {
 	// counted against it.
 	Wallet string `json:"wallet"`
 	Mode   Mode   `json:"mode"`
+	// Purpose picks the sponsorship budget (sponsored mode only): "setup"
+	// (default) or "rule_change".
+	Purpose Purpose `json:"purpose,omitempty"`
 	// Transaction is an unsigned TransactionEnvelope (base64) holding exactly
 	// one InvokeHostFunction operation with its authorization entries already
 	// signed. Its source account, sequence number, fee and Soroban data are
@@ -134,7 +158,7 @@ func Validate(req Request, policy Policy, relayerAccounts map[string]bool, forwa
 		Auth:         invoke.Auth,
 	}
 	if req.Mode == ModeSponsored && !policy.Allows(call, req.Wallet) {
-		return Call{}, fmt.Errorf("%w: %s.%s is not a sponsored setup call for wallet %s",
+		return Call{}, fmt.Errorf("%w: %s.%s is not a sponsored call for wallet %s",
 			ErrNotSponsorable, call.Contract, call.Function, req.Wallet)
 	}
 	return call, nil
@@ -176,7 +200,9 @@ type Rule struct {
 }
 
 // Policy is the set of calls Latch pays for: a new wallet's setup
-// transactions only (deployment, setup-send-rules, setup-swap-rules).
+// (deployment, setup-send-rules, setup-swap-rules) and the owner's rule
+// changes (add/remove/extend/rename rules, signers, policies, and the
+// threshold and spending-limit setters).
 type Policy struct{ Rules []Rule }
 
 // ParsePolicy reads "CONTRACT:function,CONTRACT:function", where CONTRACT is
@@ -205,7 +231,16 @@ func ParsePolicy(s string) (Policy, error) {
 	return p, nil
 }
 
-// Allows reports whether call, made for wallet, is a sponsored setup call.
+// Calls lists the policy as "CONTRACT:function" entries, as configured.
+func (p Policy) Calls() []string {
+	out := make([]string, 0, len(p.Rules))
+	for _, r := range p.Rules {
+		out = append(out, r.Contract+":"+r.Function)
+	}
+	return out
+}
+
+// Allows reports whether call, made for wallet, is a sponsored call.
 func (p Policy) Allows(call Call, wallet string) bool {
 	for _, r := range p.Rules {
 		if r.Function != call.Function {

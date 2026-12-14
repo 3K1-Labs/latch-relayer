@@ -39,12 +39,16 @@ type Gasless struct {
 	InstanceID string // identifies this process in channel leases
 
 	// SponsoredCalls is the raw SPONSORED_CALLS list: the only calls Latch
-	// pays for (a new wallet's setup), "CONTRACT:function" or "wallet:function".
+	// pays for (a new wallet's setup and the owner's rule changes),
+	// "CONTRACT:function" or "wallet:function".
 	SponsoredCalls string
 	// Sponsorship caps.
 	SponsorMaxTxPerWallet      int
 	SponsorMaxStroopsPerWallet int64
 	SponsorMaxStroopsPerDay    int64
+	// SponsorMaxRuleChangesPerWalletPerDay caps sponsored rule changes per
+	// wallet over a rolling 24h, separately from the lifetime setup cap.
+	SponsorMaxRuleChangesPerWalletPerDay int
 	// MaxInclusionFeeStroops caps the per-operation inclusion fee bid.
 	MaxInclusionFeeStroops int64
 	// SyncWait is how long POST /gasless/submit waits for a final outcome
@@ -169,10 +173,13 @@ func LoadGasless() (*Gasless, error) {
 	// Sponsorship: what Latch pays for, and how much.
 	cfg.SponsoredCalls = os.Getenv("SPONSORED_CALLS")
 	if strings.TrimSpace(cfg.SponsoredCalls) == "" {
-		return nil, errors.New("SPONSORED_CALLS is required: the setup calls Latch pays for, e.g. CFACTORY...:create_account,wallet:add_context_rule,wallet:add_signer")
+		return nil, errors.New("SPONSORED_CALLS is required: the calls Latch pays for, e.g. CFACTORY...:create_account,wallet:add_context_rule,wallet:add_signer")
 	}
 	if cfg.SponsorMaxTxPerWallet, err = envInt("SPONSOR_MAX_TX_PER_WALLET", 5); err != nil || cfg.SponsorMaxTxPerWallet <= 0 {
 		return nil, errors.New("SPONSOR_MAX_TX_PER_WALLET must be a positive integer")
+	}
+	if cfg.SponsorMaxRuleChangesPerWalletPerDay, err = envInt("SPONSOR_MAX_RULE_CHANGES_PER_WALLET_PER_DAY", 10); err != nil || cfg.SponsorMaxRuleChangesPerWalletPerDay <= 0 {
+		return nil, errors.New("SPONSOR_MAX_RULE_CHANGES_PER_WALLET_PER_DAY must be a positive integer")
 	}
 	if cfg.SponsorMaxStroopsPerWallet, err = envXLM("SPONSOR_MAX_XLM_PER_WALLET", "2"); err != nil {
 		return nil, err

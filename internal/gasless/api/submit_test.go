@@ -97,6 +97,7 @@ func TestSubmit_ErrorMapping(t *testing.T) {
 		sponsor.ErrForwardNotBuilt: {501, "not_implemented"},
 		sponsor.ErrConflict:        {409, "request_id_conflict"},
 		sponsor.ErrWalletCap:       {429, "wallet_cap_reached"},
+		sponsor.ErrRuleChangeCap:   {429, "rule_change_cap_reached"},
 		sponsor.ErrDailyBudget:     {429, "daily_budget_reached"},
 		sponsor.ErrForwardFailures: {429, "forward_failure_limit"},
 		sponsor.ErrForwardInFlight: {429, "forward_in_flight_limit"},
@@ -143,6 +144,8 @@ func (f fakeQuoter) Quote(_ context.Context, token string, resourceFee int64) (s
 
 func (f fakeQuoter) ForwardAddresses() (string, string) { return "CFWD", "GEXEC" }
 
+func (f fakeQuoter) SponsoredCalls() []string { return []string{"wallet:add_context_rule"} }
+
 func (f fakeQuoter) FeeTokens() []sponsor.FeeToken {
 	if f.err != nil {
 		return nil
@@ -171,8 +174,12 @@ func TestQuoteEndpoint(t *testing.T) {
 }
 
 func TestFeeTokensEndpoint(t *testing.T) {
-	if code, out := serve(t, &Submissions{Quoter: fakeQuoter{}}, "GET", "/gasless/fee-tokens", ""); code != http.StatusOK || out["fee_tokens"] == nil || out["fee_forwarder"] != "CFWD" || out["relayer"] != "GEXEC" {
+	code, out := serve(t, &Submissions{Quoter: fakeQuoter{}}, "GET", "/gasless/fee-tokens", "")
+	if code != http.StatusOK || out["fee_tokens"] == nil || out["fee_forwarder"] != "CFWD" || out["relayer"] != "GEXEC" {
 		t.Fatalf("%d %v", code, out)
+	}
+	if calls, _ := out["sponsored_calls"].([]any); len(calls) != 1 || calls[0] != "wallet:add_context_rule" {
+		t.Fatalf("sponsored_calls = %v", out["sponsored_calls"])
 	}
 	if code, _ := serve(t, &Submissions{Quoter: fakeQuoter{err: sponsor.ErrForwardNotBuilt}}, "GET", "/gasless/fee-tokens", ""); code != http.StatusNotImplemented {
 		t.Fatalf("not configured: %d", code)

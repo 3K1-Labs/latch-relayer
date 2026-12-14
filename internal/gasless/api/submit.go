@@ -33,6 +33,7 @@ type Quoter interface {
 	Quote(ctx context.Context, token string, resourceFee int64) (sponsor.Quote, error)
 	FeeTokens() []sponsor.FeeToken
 	ForwardAddresses() (feeForwarder, relayer string)
+	SponsoredCalls() []string
 }
 
 // Submissions serves POST /gasless/submit, GET /gasless/requests/{id}, and
@@ -85,7 +86,9 @@ func (s *Submissions) Quote(w http.ResponseWriter, r *http.Request) {
 }
 
 // FeeTokens lists the tokens users may pay fees in, with the FeeForwarder
-// and relayer addresses a forward() call is built with.
+// and relayer addresses a forward() call is built with, and the calls this
+// service sponsors (SPONSORED_CALLS) so latch-api can spot a mismatch with
+// its own list.
 func (s *Submissions) FeeTokens(w http.ResponseWriter, _ *http.Request) {
 	tokens := s.Quoter.FeeTokens()
 	if tokens == nil {
@@ -93,7 +96,12 @@ func (s *Submissions) FeeTokens(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	forwarder, relayer := s.Quoter.ForwardAddresses()
-	writeJSON(w, http.StatusOK, map[string]any{"fee_tokens": tokens, "fee_forwarder": forwarder, "relayer": relayer})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"fee_tokens":      tokens,
+		"fee_forwarder":   forwarder,
+		"relayer":         relayer,
+		"sponsored_calls": s.Quoter.SponsoredCalls(),
+	})
 }
 
 // Submit validates, simulates and reserves a submission, then sends it in
@@ -177,6 +185,8 @@ func prepareError(err error) (int, string) {
 		return http.StatusConflict, "request_id_conflict"
 	case errors.Is(err, sponsor.ErrWalletCap):
 		return http.StatusTooManyRequests, "wallet_cap_reached"
+	case errors.Is(err, sponsor.ErrRuleChangeCap):
+		return http.StatusTooManyRequests, "rule_change_cap_reached"
 	case errors.Is(err, sponsor.ErrDailyBudget):
 		return http.StatusTooManyRequests, "daily_budget_reached"
 	case errors.Is(err, sponsor.ErrForwardFailures):
