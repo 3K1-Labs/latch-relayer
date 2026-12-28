@@ -1,6 +1,7 @@
 package sponsor
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -137,12 +138,32 @@ var (
 
 // forwardCall is a validated forward() invocation.
 type forwardCall struct {
-	args     []xdr.ScVal
-	token    FeeToken
-	maxFee   int64
-	user     string
-	target   string
-	targetFn string
+	args       []xdr.ScVal
+	token      FeeToken
+	maxFee     int64
+	user       string
+	target     string
+	targetFn   string
+	targetArgs xdr.ScVal
+}
+
+// sep41DebitFns are SEP-41 calls that move or approve tokens from a source
+// address. The index is the argument that holds that source/owner.
+var sep41DebitFns = map[string]int{
+	"transfer":      0,
+	"burn":          0,
+	"approve":       0,
+	"transfer_from": 1,
+	"burn_from":     1,
+}
+
+// sep41ArgCount is the exact SEP-41 arity of each debit function.
+var sep41ArgCount = map[string]int{
+	"transfer":      3,
+	"burn":          2,
+	"approve":       4,
+	"transfer_from": 4,
+	"burn_from":     3,
 }
 
 // parseForward checks a call is forward() on the configured FeeForwarder
@@ -174,11 +195,16 @@ func (f *Forward) parseForward(call Call, wallet string) (forwardCall, error) {
 	if err != nil {
 		return forwardCall{}, invalid("target_contract: %v", err)
 	}
-	if target == f.ForwarderID {
-		return forwardCall{}, invalid("target_contract must not be the FeeForwarder")
-	}
-	if args[argTargetFn].Type != xdr.ScValTypeScvSymbol {
+	if args[argTargetFn].Type != xdr.ScValTypeScvSymbol || args[argTargetFn].Sym == nil {
 		return forwardCall{}, invalid("target_fn must be a symbol")
+	}
+	targetFn := string(*args[argTargetFn].Sym)
+	targetArgs, err := scVec(args[argTargetArgs])
+	if err != nil {
+		return forwardCall{}, invalid("target_args: %v", err)
+	}
+	if err := f.checkTarget(target, targetFn, targetArgs); err != nil {
+		return forwardCall{}, err
 	}
 	user, err := scAddr(args[argUser])
 	if err != nil || user != wallet {
@@ -187,8 +213,38 @@ func (f *Forward) parseForward(call Call, wallet string) (forwardCall, error) {
 	// fee_amount and relayer are this service's to set; any value is replaced.
 	return forwardCall{
 		args: args, token: ft, maxFee: maxFee, user: user,
-		target: target, targetFn: string(*args[argTargetFn].Sym),
+		target: target, targetFn: targetFn, targetArgs: args[argTargetArgs],
 	}, nil
+}
+
+// checkTarget refuses a forward() whose inner call could spend the
+// FeeForwarder's collected fees or the executor's own balances. Finding #4
+// on the contract is the same rule: the forwarder must never be the
+// target, and a token debit must not name the forwarder or the executor
+// as the source.
+func (f *Forward) checkTarget(target, fn string, args []xdr.ScVal) error {
+	if target == f.ForwarderID {
+		return invalid("target_contract must not be the FeeForwarder")
+	}
+	_, feeToken := f.Tokens[target]
+	srcIdx, debit := sep41DebitFns[fn]
+	if feeToken && !debit {
+		return invalid("fee token %s only allows transfer, burn, approve, transfer_from, or burn_from", target)
+	}
+	if !debit {
+		return nil
+	}
+	if n := sep41ArgCount[fn]; len(args) != n {
+		return invalid("target %s takes %d arguments, got %d", fn, n, len(args))
+	}
+	src, err := scAddr(args[srcIdx])
+	if err != nil {
+		return invalid("target %s source: %v", fn, err)
+	}
+	if src == f.ForwarderID || src == f.Executor.Address() {
+		return invalid("target %s must not debit the FeeForwarder or the executor", fn)
+	}
+	return nil
 }
 
 // withFee returns the host function with fee_amount and relayer filled in.
@@ -246,6 +302,9 @@ func signExecutorEntry(ctx context.Context, s signer.Signer, passphrase string, 
 	if entry.Credentials.Type != xdr.SorobanCredentialsTypeSorobanCredentialsAddress || entry.Credentials.Address == nil {
 		return xdr.SorobanAuthorizationEntry{}, errors.New("executor entry must use address credentials")
 	}
+	if len(entry.RootInvocation.SubInvocations) != 0 {
+		return xdr.SorobanAuthorizationEntry{}, errors.New("executor entry must not authorize sub-invocations")
+	}
 	creds := *entry.Credentials.Address
 	creds.SignatureExpirationLedger = xdr.Uint32(expirationLedger)
 
@@ -291,8 +350,11 @@ func signExecutorEntry(ctx context.Context, s signer.Signer, passphrase string, 
 func setRootFeeAmount(entry xdr.SorobanAuthorizationEntry, feeAmount int64) (xdr.SorobanAuthorizationEntry, error) {
 	fn := entry.RootInvocation.Function
 	if fn.Type != xdr.SorobanAuthorizedFunctionTypeSorobanAuthorizedFunctionTypeContractFn || fn.ContractFn == nil ||
-		len(fn.ContractFn.Args) != forwardArgCount {
+		string(fn.ContractFn.FunctionName) != forwardFn || len(fn.ContractFn.Args) != forwardArgCount {
 		return xdr.SorobanAuthorizationEntry{}, errors.New("executor entry is not a forward() authorization")
+	}
+	if len(entry.RootInvocation.SubInvocations) != 0 {
+		return xdr.SorobanAuthorizationEntry{}, errors.New("executor entry must not authorize sub-invocations")
 	}
 	inv := *fn.ContractFn
 	args := append([]xdr.ScVal(nil), inv.Args...)
@@ -304,6 +366,88 @@ func setRootFeeAmount(entry xdr.SorobanAuthorizationEntry, feeAmount int64) (xdr
 }
 
 // ── ScVal helpers ────────────────────────────────────────────────────────────
+
+// validateExecutorEntry refuses to sign a recorded executor authorization
+// that is not exactly FeeForwarder.forward(...) for this request, with the
+// executor as relayer and no nested calls. A nested xlm.transfer from the
+// executor would otherwise be covered by the same signature.
+func (f *Forward) validateExecutorEntry(entry xdr.SorobanAuthorizationEntry, fc forwardCall) error {
+	addr, err := authAddress(entry.Credentials)
+	if err != nil {
+		return fmt.Errorf("executor entry: %w", err)
+	}
+	if addr != f.Executor.Address() {
+		return fmt.Errorf("executor entry authorizes %s, want %s", addr, f.Executor.Address())
+	}
+	if n := len(entry.RootInvocation.SubInvocations); n != 0 {
+		return fmt.Errorf("executor entry has %d sub-invocations, want none", n)
+	}
+	fn := entry.RootInvocation.Function
+	if fn.Type != xdr.SorobanAuthorizedFunctionTypeSorobanAuthorizedFunctionTypeContractFn || fn.ContractFn == nil {
+		return errors.New("executor entry is not a contract call")
+	}
+	inv := fn.ContractFn
+	contract, err := scAddressString(inv.ContractAddress)
+	if err != nil || contract != f.ForwarderID {
+		return fmt.Errorf("executor entry targets %s, want FeeForwarder %s", contract, f.ForwarderID)
+	}
+	if string(inv.FunctionName) != forwardFn {
+		return fmt.Errorf("executor entry invokes %s, want %s", inv.FunctionName, forwardFn)
+	}
+	if len(inv.Args) != forwardArgCount {
+		return fmt.Errorf("executor entry has %d arguments, want %d", len(inv.Args), forwardArgCount)
+	}
+	relayer, err := scAddr(inv.Args[argRelayer])
+	if err != nil || relayer != f.Executor.Address() {
+		return errors.New("executor entry relayer argument is not the executor")
+	}
+	return matchForwardArgs(inv.Args, fc)
+}
+
+// matchForwardArgs checks that simulation recorded the same user-authorized
+// fields the request was validated with, so a substituted inner call cannot
+// be signed.
+func matchForwardArgs(args []xdr.ScVal, fc forwardCall) error {
+	user, err := scAddr(args[argUser])
+	if err != nil || user != fc.user {
+		return errors.New("simulated forward user does not match the request")
+	}
+	token, err := scAddr(args[argFeeToken])
+	if err != nil || token != fc.token.Contract {
+		return errors.New("simulated forward fee_token does not match the request")
+	}
+	target, err := scAddr(args[argTarget])
+	if err != nil || target != fc.target {
+		return errors.New("simulated forward target_contract does not match the request")
+	}
+	if args[argTargetFn].Type != xdr.ScValTypeScvSymbol || args[argTargetFn].Sym == nil || string(*args[argTargetFn].Sym) != fc.targetFn {
+		return errors.New("simulated forward target_fn does not match the request")
+	}
+	if !scValEqual(args[argTargetArgs], fc.targetArgs) {
+		return errors.New("simulated forward target_args do not match the request")
+	}
+	maxFee, err := scI128(args[argMaxFee])
+	if err != nil || maxFee != fc.maxFee {
+		return errors.New("simulated forward max_fee_amount does not match the request")
+	}
+	if !scValEqual(args[argExpiration], fc.args[argExpiration]) {
+		return errors.New("simulated forward expiration_ledger does not match the request")
+	}
+	return nil
+}
+
+func scValEqual(a, b xdr.ScVal) bool {
+	ab, errA := a.MarshalBinary()
+	bb, errB := b.MarshalBinary()
+	return errA == nil && errB == nil && bytes.Equal(ab, bb)
+}
+
+func scVec(v xdr.ScVal) ([]xdr.ScVal, error) {
+	if v.Type != xdr.ScValTypeScvVec || v.Vec == nil || *v.Vec == nil {
+		return nil, errors.New("not a vec")
+	}
+	return []xdr.ScVal(**v.Vec), nil
+}
 
 func scAddr(v xdr.ScVal) (string, error) {
 	if v.Type != xdr.ScValTypeScvAddress || v.Address == nil {
