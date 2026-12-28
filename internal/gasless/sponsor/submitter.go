@@ -208,6 +208,9 @@ func (s *Submitter) priceForward(ctx context.Context, call Call, fc forwardCall,
 	if err != nil {
 		return Call{}, nil, fmt.Errorf("%w: %v", ErrSimulation, err)
 	}
+	if err := f.validateExecutorEntry(recorded, fc); err != nil {
+		return Call{}, nil, fmt.Errorf("%w: %v", ErrSimulation, err)
+	}
 	estimate, err := s.feeFor(ctx, fc, inclusion, resp.MinResourceFee)
 	if err != nil {
 		return Call{}, nil, err
@@ -219,7 +222,7 @@ func (s *Submitter) priceForward(ctx context.Context, call Call, fc forwardCall,
 	}
 	expiration := latest.Sequence + f.AuthLedgers
 
-	probe, err := s.withExecutor(ctx, call, recorded, estimate, expiration)
+	probe, err := s.withExecutor(ctx, call, fc, recorded, estimate, expiration)
 	if err != nil {
 		return Call{}, nil, err
 	}
@@ -232,7 +235,7 @@ func (s *Submitter) priceForward(ctx context.Context, call Call, fc forwardCall,
 		return Call{}, nil, err
 	}
 
-	out, err := s.withExecutor(ctx, call, recorded, fee, expiration)
+	out, err := s.withExecutor(ctx, call, fc, recorded, fee, expiration)
 	if err != nil {
 		return Call{}, nil, err
 	}
@@ -258,7 +261,7 @@ func (s *Submitter) feeFor(ctx context.Context, fc forwardCall, inclusion, resou
 
 // withExecutor returns call with fee_amount set to fee and the executor's
 // recorded entry, signed at that fee, appended to the user's entries.
-func (s *Submitter) withExecutor(ctx context.Context, call Call, recorded xdr.SorobanAuthorizationEntry, fee int64, expiration uint32) (Call, error) {
+func (s *Submitter) withExecutor(ctx context.Context, call Call, fc forwardCall, recorded xdr.SorobanAuthorizationEntry, fee int64, expiration uint32) (Call, error) {
 	f := s.Forward
 	hf, err := f.withFee(call, fee)
 	if err != nil {
@@ -266,6 +269,9 @@ func (s *Submitter) withExecutor(ctx context.Context, call Call, recorded xdr.So
 	}
 	entry, err := setRootFeeAmount(recorded, fee)
 	if err != nil {
+		return Call{}, fmt.Errorf("%w: %v", ErrSimulation, err)
+	}
+	if err := f.validateExecutorEntry(entry, fc); err != nil {
 		return Call{}, fmt.Errorf("%w: %v", ErrSimulation, err)
 	}
 	signed, err := signExecutorEntry(ctx, f.Executor, s.Passphrase, entry, expiration)
@@ -278,21 +284,32 @@ func (s *Submitter) withExecutor(ctx context.Context, call Call, recorded xdr.So
 	return out, nil
 }
 
-// executorEntry finds the executor's recorded authorization.
+// executorEntry finds the executor's recorded authorization. More than one
+// entry for the executor is refused: a nested debit would otherwise sit
+// beside the forward() entry and could be signed by mistake.
 func executorEntry(resp protocol.SimulateTransactionResponse, executor string) (xdr.SorobanAuthorizationEntry, error) {
 	if len(resp.Results) == 0 || resp.Results[0].AuthXDR == nil {
 		return xdr.SorobanAuthorizationEntry{}, errors.New("simulation recorded no authorizations")
 	}
+	var found xdr.SorobanAuthorizationEntry
+	n := 0
 	for _, b64 := range *resp.Results[0].AuthXDR {
 		var e xdr.SorobanAuthorizationEntry
 		if err := xdr.SafeUnmarshalBase64(b64, &e); err != nil {
 			return xdr.SorobanAuthorizationEntry{}, fmt.Errorf("decode recorded auth: %w", err)
 		}
 		if addr, err := authAddress(e.Credentials); err == nil && addr == executor {
-			return e, nil
+			n++
+			found = e
 		}
 	}
-	return xdr.SorobanAuthorizationEntry{}, errors.New("simulation recorded no executor authorization")
+	if n == 0 {
+		return xdr.SorobanAuthorizationEntry{}, errors.New("simulation recorded no executor authorization")
+	}
+	if n > 1 {
+		return xdr.SorobanAuthorizationEntry{}, fmt.Errorf("simulation recorded %d executor authorizations, want 1", n)
+	}
+	return found, nil
 }
 
 // payloadHash identifies a request body, so a reused request_id with a
