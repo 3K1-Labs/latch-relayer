@@ -4,7 +4,7 @@
 
 If you believe you have found a security vulnerability in latch-relayer, please do not open a public GitHub issue.
 
-Report it privately via GitHub's [Security Advisories](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing/privately-reporting-a-security-vulnerability) feature, or by emailing **security@3000labs.com**.
+Report it privately via GitHub's [Security Advisories](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing/privately-reporting-a-security-vulnerability) feature, or by emailing **superfranky@3k1labs.io**.
 
 We will acknowledge receipt within 48 hours and aim to resolve confirmed vulnerabilities within 14 days.
 
